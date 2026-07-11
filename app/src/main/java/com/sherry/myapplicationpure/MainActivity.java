@@ -60,9 +60,19 @@ public class MainActivity extends AppCompatActivity {
     public static final String KEY_GATEWAY_TCP_OK = "gateway_tcp_ok";
     public static final String KEY_GATEWAY_TCP_CHECKED_WALL_MS = "gateway_tcp_checked_wall_ms";
     public static final String KEY_HEALTH_CHECK_INTERVAL_SEC = "health_check_interval_sec";
+    public static final String KEY_BOOT_FOREGROUND_PENDING = "boot_foreground_pending";
+    public static final String KEY_BOOT_FOREGROUND_PENDING_REASON = "boot_foreground_pending_reason";
+    public static final String KEY_BOOT_FOREGROUND_PENDING_WALL_MS = "boot_foreground_pending_wall_ms";
+    public static final String EXTRA_BOOT_FOREGROUND_RECOVERY = "boot_foreground_recovery";
+    public static final String EXTRA_BOOT_FOREGROUND_REASON = "boot_foreground_reason";
     private static long processStartWallMs = 0L;
     private static long processStartElapsedMs = 0L;
+    private static final long CONNECTED_STATUS_MAX_AGE_MS = 2 * 60_000L;
     private final Handler handler = new Handler(Looper.getMainLooper());
+    private final Runnable autoBootBackgroundRunnable = () -> {
+        appendSysLog("开机自启前台页面使用返回逻辑退出");
+        performBackExit("boot_auto_back");
+    };
     private JSONObject configJson;
     private File configFile;
     private File runtimeLogFile;
@@ -82,12 +92,13 @@ public class MainActivity extends AppCompatActivity {
         configJson = loadConfigFromDisk();
         initProcessStartTime();
         scheduleBootMetaLog();
+        handleStartupIntent(getIntent());
 
         Button btnGlobalBack = findViewById(R.id.btnGlobalBack);
         Button btnGlobalHome = findViewById(R.id.btnGlobalHome);
         Button btnGlobalRecents = findViewById(R.id.btnGlobalRecents);
 
-        btnGlobalBack.setOnClickListener(v -> getOnBackPressedDispatcher().onBackPressed());
+        btnGlobalBack.setOnClickListener(v -> performBackExit("global_back_button"));
         btnGlobalHome.setOnClickListener(v -> {
             moveTaskToBack(true);
             appendRuntimeLog("[APP] 触发主页键（moveTaskToBack）");
@@ -132,6 +143,13 @@ public class MainActivity extends AppCompatActivity {
             @Override
             public void onTabReselected(TabLayout.Tab tab) {}
         });
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleStartupIntent(intent);
     }
 
     public synchronized String getGatewayIp() {
@@ -357,27 +375,50 @@ public class MainActivity extends AppCompatActivity {
     }
 
     public void startBridge(String ip, String key) {
+        startBridge(ip, key, true, "manual_start");
+    }
+
+    private void startBridge(String ip, String key, boolean enableAutoStart, String reason) {
+        if (enableAutoStart) {
+            setServiceAutoStartEnabled(true);
+        }
         Intent intent = new Intent(this, PythonRunnerService.class);
         intent.setAction(PythonRunnerService.ACTION_START);
         intent.putExtra(PythonRunnerService.EXTRA_GATEWAY_IP, ip);
         intent.putExtra(PythonRunnerService.EXTRA_BEMFA_KEY, key);
         // 用户在前台主动点击时，直接 startService 更不容易触发 FGS 启动时机限制。
         startService(intent);
-        setServiceAutoStartEnabled(true);
-        appendRuntimeLog("[APP] 启动服务 gateway_ip=" + ip + ", key_len=" + key.length());
+        appendRuntimeLog("[APP] 启动服务 reason=" + reason + ", gateway_ip=" + ip + ", key_len=" + key.length());
     }
 
     public void stopBridge() {
+        stopBridge(true);
+    }
+
+    private void stopBridge(boolean disableAutoStart) {
         Intent intent = new Intent(this, PythonRunnerService.class);
         intent.setAction(PythonRunnerService.ACTION_STOP);
         startService(intent);
-        setServiceAutoStartEnabled(false);
-        appendRuntimeLog("[APP] 停止服务请求已发送");
+        if (disableAutoStart) {
+            setServiceAutoStartEnabled(false);
+        }
+        appendRuntimeLog("[APP] 停止服务请求已发送 disable_auto_start=" + disableAutoStart);
     }
 
     public void restartBridge(String ip, String key) {
-        stopBridge();
-        handler.postDelayed(() -> startBridge(ip, key), 450);
+        setServiceAutoStartEnabled(true);
+        stopBridge(false);
+        handler.postDelayed(() -> startBridge(ip, key, true, "manual_restart"), 450);
+    }
+
+    private void startBridgeAuto(String ip, String key, String reason) {
+        setServiceAutoStartEnabled(true);
+        Intent intent = new Intent(this, PythonRunnerService.class);
+        intent.setAction(PythonRunnerService.ACTION_START_AUTO);
+        intent.putExtra(PythonRunnerService.EXTRA_GATEWAY_IP, ip);
+        intent.putExtra(PythonRunnerService.EXTRA_BEMFA_KEY, key);
+        startService(intent);
+        appendSysLog("Activity兜底拉起自启动服务 reason=" + reason + ", gateway_ip=" + ip + ", key_len=" + key.length());
     }
 
     public void controlDevice(String deviceName, boolean on) {
@@ -637,7 +678,136 @@ public class MainActivity extends AppCompatActivity {
         getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
             .edit()
             .putBoolean(KEY_SERVICE_AUTO_START, enabled)
+            .commit();
+    }
+
+    private void handleStartupIntent(Intent intent) {
+        String reason = null;
+        if (intent != null && intent.getBooleanExtra(EXTRA_BOOT_FOREGROUND_RECOVERY, false)) {
+            reason = intent.getStringExtra(EXTRA_BOOT_FOREGROUND_REASON);
+        }
+        if (reason == null || reason.trim().isEmpty()) {
+            reason = consumeBootForegroundPendingReason();
+        }
+        if (reason != null && !reason.trim().isEmpty()) {
+            handleBootForegroundRecovery(reason);
+        } else {
+            scheduleAutoStartRecovery();
+        }
+    }
+
+    private void handleBootForegroundRecovery(String reason) {
+        if (reason == null || reason.trim().isEmpty()) {
+            reason = "boot_foreground";
+        }
+        clearBootForegroundPending();
+        handler.removeCallbacks(autoBootBackgroundRunnable);
+        appendSysLog("开机自启拉起前台页面 reason=" + reason);
+        String finalReason = reason;
+        handler.postDelayed(() -> recoverAutoStartFromForeground("boot_foreground_" + finalReason), 600L);
+        handler.postDelayed(autoBootBackgroundRunnable, 6_000L);
+    }
+
+    private String consumeBootForegroundPendingReason() {
+        boolean pending = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+            .getBoolean(KEY_BOOT_FOREGROUND_PENDING, false);
+        if (!pending) return null;
+        long markedAt = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+            .getLong(KEY_BOOT_FOREGROUND_PENDING_WALL_MS, 0L);
+        String reason = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+            .getString(KEY_BOOT_FOREGROUND_PENDING_REASON, "boot_pending");
+        clearBootForegroundPending();
+        long ageMs = markedAt > 0L ? System.currentTimeMillis() - markedAt : 0L;
+        if (markedAt > 0L && ageMs > 10 * 60_000L) {
+            appendSysLog("忽略过期的开机前台自启标记 reason=" + reason + ", age_ms=" + ageMs);
+            return null;
+        }
+        return reason;
+    }
+
+    private void clearBootForegroundPending() {
+        getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_BOOT_FOREGROUND_PENDING, false)
+            .remove(KEY_BOOT_FOREGROUND_PENDING_REASON)
+            .remove(KEY_BOOT_FOREGROUND_PENDING_WALL_MS)
             .apply();
+    }
+
+    private void performBackExit(String reason) {
+        appendRuntimeLog("[APP] 触发返回 reason=" + reason);
+        getOnBackPressedDispatcher().onBackPressed();
+    }
+
+    private void recoverAutoStartFromForeground(String reason) {
+        boolean enabled = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+            .getBoolean(KEY_SERVICE_AUTO_START, false);
+        if (!enabled) {
+            appendSysLog("前台自启动跳过: 开机自启未开启 reason=" + reason);
+            return;
+        }
+
+        String ip = getGatewayIp().trim();
+        String key = getBemfaKey().trim();
+        if (ip.isEmpty() || key.isEmpty()) {
+            appendSysLog("前台自启动跳过: 配置不完整 reason=" + reason);
+            return;
+        }
+
+        if (isBridgeConnectedRecently()) {
+            appendSysLog("前台自启动跳过: 云桥接已连接 reason=" + reason);
+            return;
+        }
+
+        appendSysLog("前台自启动执行手动启动路径 reason=" + reason + ", gateway_ip=" + ip + ", key_len=" + key.length());
+        startBridge(ip, key, true, reason);
+    }
+
+    private void scheduleAutoStartRecovery() {
+        handler.postDelayed(() -> recoverAutoStartIfNeeded("activity_create"), 1800L);
+    }
+
+    private void recoverAutoStartIfNeeded(String reason) {
+        boolean enabled = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+            .getBoolean(KEY_SERVICE_AUTO_START, false);
+        if (!enabled) return;
+
+        String ip = getGatewayIp().trim();
+        String key = getBemfaKey().trim();
+        if (ip.isEmpty() || key.isEmpty()) {
+            appendSysLog("Activity自启动兜底跳过: 配置不完整 reason=" + reason);
+            return;
+        }
+
+        boolean serviceAlive = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+            .getBoolean(KEY_SERVICE_ALIVE, false);
+        boolean workerRunning = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+            .getBoolean(KEY_BRIDGE_WORKER_RUNNING, false);
+        boolean cloudConnected = isBridgeConnected();
+        long serviceUpdatedAt = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+            .getLong(KEY_SERVICE_ALIVE_UPDATED_WALL_MS, 0L);
+        long workerUpdatedAt = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+            .getLong(KEY_BRIDGE_WORKER_UPDATED_WALL_MS, 0L);
+        long cloudUpdatedAt = getBridgeStatusUpdatedAt();
+        boolean staleStatus = isWallTimeBeforeCurrentBoot(serviceUpdatedAt)
+            || isWallTimeBeforeCurrentBoot(workerUpdatedAt)
+            || isWallTimeBeforeCurrentBoot(cloudUpdatedAt);
+        if (!staleStatus && serviceAlive && workerRunning && cloudConnected) {
+            return;
+        }
+
+        appendSysLog("Activity检测到自启动开启但桥接未完全运行，执行补启动 reason=" + reason
+            + ", service_alive=" + serviceAlive
+            + ", worker_running=" + workerRunning
+            + ", cloud_connected=" + cloudConnected
+            + ", stale_status=" + staleStatus);
+        startBridgeAuto(ip, key, reason);
+    }
+
+    private boolean isWallTimeBeforeCurrentBoot(long wallMs) {
+        if (wallMs <= 0L) return true;
+        long currentBootWallMs = System.currentTimeMillis() - SystemClock.elapsedRealtime();
+        return wallMs < currentBootWallMs - 2_000L;
     }
 
     @Override
@@ -695,6 +865,25 @@ public class MainActivity extends AppCompatActivity {
             if (!statusFile.exists()) return false;
             JSONObject root = readJson(statusFile);
             return root.optBoolean("connected", false);
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private boolean isBridgeConnectedRecently() {
+        try {
+            File statusFile = new File(getFilesDir(), "bridge_status.json");
+            if (!statusFile.exists()) return false;
+            JSONObject root = readJson(statusFile);
+            if (!root.optBoolean("connected", false)) return false;
+            long updatedAt = getBridgeStatusUpdatedAt();
+            if (updatedAt <= 0L) return false;
+            long ageMs = System.currentTimeMillis() - updatedAt;
+            boolean fresh = !isWallTimeBeforeCurrentBoot(updatedAt) && ageMs <= CONNECTED_STATUS_MAX_AGE_MS;
+            if (!fresh) {
+                appendSysLog("忽略过期云桥接状态 updated_at=" + updatedAt + ", age_ms=" + ageMs);
+            }
+            return fresh;
         } catch (Exception e) {
             return false;
         }

@@ -3,6 +3,8 @@ package com.sherry.myapplicationpure;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
+import android.app.AlarmManager;
+import android.app.PendingIntent;
 import android.media.AudioAttributes;
 import android.content.BroadcastReceiver;
 import android.app.Service;
@@ -67,6 +69,9 @@ public class PythonRunnerService extends Service {
     private static final int GATEWAY_CONNECT_TIMEOUT_MS = 10_000;
     private static final long AUTO_RETRY_INTERVAL_MS = 60_000L;
     private static final long AUTO_RETRY_WINDOW_MS = 30 * 60_000L;
+    private static final int SERVICE_RECOVERY_REQUEST_CODE = 33000;
+    private static final long SERVICE_RECOVERY_DELAY_MS = 10_000L;
+    private static final long SERVICE_KEEPALIVE_DELAY_MS = 60_000L;
 
     private final ExecutorService bridgeExecutor = Executors.newSingleThreadExecutor();
     private final ExecutorService commandExecutor = Executors.newSingleThreadExecutor();
@@ -85,7 +90,7 @@ public class PythonRunnerService extends Service {
     private long autoRetryWindowStartElapsed = 0L;
     private String currentGatewayIp = "";
     private String currentBemfaKey = "";
-    private boolean stopRequestedByUser = false;
+    private volatile boolean stopRequestedByUser = false;
     private final AtomicBoolean healthLoopRunning = new AtomicBoolean(false);
     private final Object healthLoopLock = new Object();
     private Thread healthCheckThread;
@@ -99,7 +104,7 @@ public class PythonRunnerService extends Service {
                 setAutoRetryWindowState(false, 0L);
                 return;
             }
-            if (isNetworkConnected && !isBemfaConnected() && !running.get()) {
+            if (!isBemfaConnected() && !running.get() && ensureCurrentBridgeConfigLoaded("auto_retry_loop")) {
                 startWork(currentGatewayIp, currentBemfaKey);
             }
             retryHandler.postDelayed(this, AUTO_RETRY_INTERVAL_MS);
@@ -124,6 +129,7 @@ public class PythonRunnerService extends Service {
         if (ACTION_STOP.equals(action)) {
             stopRequestedByUser = true;
             persistServiceAlive(false);
+            cancelServiceRecoveryAlarm("user_stop");
             stopWork();
             stopHealthCheckLoop("service_stop");
             stopForeground(STOP_FOREGROUND_REMOVE);
@@ -144,6 +150,29 @@ public class PythonRunnerService extends Service {
             return START_STICKY;
         }
 
+        if (action == null && isServiceAutoStartEnabled()) {
+            BridgeConfig config = resolveBridgeConfig();
+            currentGatewayIp = config.ip;
+            currentBemfaKey = config.key;
+            if (currentGatewayIp.isEmpty() || currentBemfaKey.isEmpty()) {
+                appendSysLog("系统恢复服务跳过：网关IP或Bemfa Key为空");
+                stopSelf();
+                return START_NOT_STICKY;
+            }
+            try {
+                startForeground(NOTIF_ID, buildNotification("自动连接窗口：等待网络 @" + currentGatewayIp));
+            } catch (RuntimeException e) {
+                e.printStackTrace();
+                stopSelf();
+                return START_NOT_STICKY;
+            }
+            ensureReconnectWindowAndTryStart("null_intent_restart");
+            scheduleServiceRecovery("null_intent_keepalive", SERVICE_KEEPALIVE_DELAY_MS);
+            startHealthCheckLoop(false, "null_intent_restart");
+            commandExecutor.submit(this::runQuickGatewayProbeOnly);
+            return START_REDELIVER_INTENT;
+        }
+
         if (ACTION_START.equals(action)) {
             String ip = intent.getStringExtra(EXTRA_GATEWAY_IP);
             String bemfaKey = intent.getStringExtra(EXTRA_BEMFA_KEY);
@@ -161,9 +190,10 @@ public class PythonRunnerService extends Service {
             startWork(currentGatewayIp, currentBemfaKey);
             // 手动启动也纳入“自动重试窗口”策略，避免首轮失败后不再重连。
             ensureReconnectWindowAndTryStart("manual_start");
+            scheduleServiceRecovery("manual_keepalive", SERVICE_KEEPALIVE_DELAY_MS);
             startHealthCheckLoop(false, "manual_start");
             commandExecutor.submit(this::runQuickGatewayProbeOnly);
-            return START_STICKY;
+            return START_REDELIVER_INTENT;
         }
 
         if (ACTION_START_AUTO.equals(action)) {
@@ -171,17 +201,21 @@ public class PythonRunnerService extends Service {
             String bemfaKey = intent.getStringExtra(EXTRA_BEMFA_KEY);
             currentGatewayIp = ip == null ? "" : ip;
             currentBemfaKey = bemfaKey == null ? "" : bemfaKey;
+            BridgeConfig diskConfig = resolveBridgeConfig();
+            currentGatewayIp = diskConfig.ip;
+            currentBemfaKey = diskConfig.key;
             try {
-                startForeground(NOTIF_ID, buildNotification("自动连接窗口：等待网络 @" + ip));
+                startForeground(NOTIF_ID, buildNotification("自动连接窗口：等待网络 @" + currentGatewayIp));
             } catch (RuntimeException e) {
                 e.printStackTrace();
                 stopSelf();
                 return START_NOT_STICKY;
             }
             ensureReconnectWindowAndTryStart("auto_start");
+            scheduleServiceRecovery("auto_keepalive", SERVICE_KEEPALIVE_DELAY_MS);
             startHealthCheckLoop(false, "auto_start");
             commandExecutor.submit(this::runQuickGatewayProbeOnly);
-            return START_STICKY;
+            return START_REDELIVER_INTENT;
         }
 
         if (ACTION_DEVICE_CONTROL.equals(action)) {
@@ -196,6 +230,10 @@ public class PythonRunnerService extends Service {
     }
 
     private void startWork(String gatewayIp, String bemfaKey) {
+        if (gatewayIp == null || gatewayIp.trim().isEmpty() || bemfaKey == null || bemfaKey.trim().isEmpty()) {
+            appendSysLog("跳过桥接线程启动：网关IP或Bemfa Key为空");
+            return;
+        }
         if (!running.compareAndSet(false, true)) return;
         persistBridgeWorkerRunning(true);
 
@@ -217,6 +255,11 @@ public class PythonRunnerService extends Service {
             } finally {
                 running.set(false);
                 persistBridgeWorkerRunning(false);
+                if (!stopRequestedByUser && isServiceAutoStartEnabled()) {
+                    appendSysLog("桥接线程已退出，安排服务自恢复");
+                    retryHandler.postDelayed(() -> ensureReconnectWindowAndTryStart("worker_exit"), 5_000L);
+                    scheduleServiceRecovery("worker_exit", SERVICE_RECOVERY_DELAY_MS);
+                }
             }
         });
     }
@@ -226,7 +269,7 @@ public class PythonRunnerService extends Service {
         autoRetryWindowStartElapsed = SystemClock.elapsedRealtime();
         setAutoRetryWindowState(true, System.currentTimeMillis() + AUTO_RETRY_WINDOW_MS);
         retryHandler.removeCallbacks(autoRetryRunnable);
-        if (isNetworkConnected && !isBemfaConnected() && !running.get()) {
+        if (!isBemfaConnected() && !running.get() && ensureCurrentBridgeConfigLoaded("auto_retry_window")) {
             startWork(currentGatewayIp, currentBemfaKey);
         }
         retryHandler.postDelayed(autoRetryRunnable, AUTO_RETRY_INTERVAL_MS);
@@ -236,7 +279,7 @@ public class PythonRunnerService extends Service {
         // 每次触发都续期开 30 分钟窗口
         startAutoRetryWindow();
         appendSysLog("自动重试窗口续开30分钟 reason=" + reason);
-        if (isNetworkConnected && !isBemfaConnected() && !running.get()) {
+        if (!isBemfaConnected() && !running.get() && ensureCurrentBridgeConfigLoaded(reason)) {
             appendSysLog("触发立即重连尝试 reason=" + reason);
             startWork(currentGatewayIp, currentBemfaKey);
         }
@@ -692,6 +735,120 @@ public class PythonRunnerService extends Service {
             .apply();
     }
 
+    private boolean isServiceAutoStartEnabled() {
+        return getSharedPreferences(MainActivity.PREFS_NAME, MODE_PRIVATE)
+            .getBoolean(MainActivity.KEY_SERVICE_AUTO_START, false);
+    }
+
+    private BridgeConfig resolveBridgeConfig() {
+        String ip = currentGatewayIp == null ? "" : currentGatewayIp.trim();
+        String key = currentBemfaKey == null ? "" : currentBemfaKey.trim();
+        if (!ip.isEmpty() && !key.isEmpty()) {
+            return new BridgeConfig(ip, key);
+        }
+        try {
+            File configFile = new File(getFilesDir(), "config.json");
+            if (!configFile.exists()) return BridgeConfig.empty();
+            JSONObject root = readJson(configFile);
+            JSONObject gateway = root.optJSONObject("gateway");
+            JSONObject bemfa = root.optJSONObject("bemfa");
+            if (gateway == null || bemfa == null) return BridgeConfig.empty();
+            return new BridgeConfig(
+                gateway.optString("ip", "").trim(),
+                bemfa.optString("key", "").trim()
+            );
+        } catch (Exception e) {
+            appendSysLog("读取桥接配置失败: " + e.getMessage());
+            return BridgeConfig.empty();
+        }
+    }
+
+    private boolean ensureCurrentBridgeConfigLoaded(String reason) {
+        BridgeConfig config = resolveBridgeConfig();
+        currentGatewayIp = config.ip;
+        currentBemfaKey = config.key;
+        if (currentGatewayIp.isEmpty() || currentBemfaKey.isEmpty()) {
+            appendSysLog("自动重连跳过：网关IP或Bemfa Key为空 reason=" + reason);
+            return false;
+        }
+        return true;
+    }
+
+    private void scheduleServiceRecovery(String reason, long delayMs) {
+        if (!isServiceAutoStartEnabled()) return;
+        BridgeConfig config = resolveBridgeConfig();
+        if (config.ip.isEmpty() || config.key.isEmpty()) {
+            appendSysLog("跳过服务自恢复闹钟：网关IP或Bemfa Key为空 reason=" + reason);
+            return;
+        }
+        try {
+            Intent recoveryIntent = new Intent(this, BootRecoveryActivity.class);
+            recoveryIntent.putExtra(BootRecoveryActivity.EXTRA_REASON, "service_recovery_" + reason);
+            recoveryIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_NO_ANIMATION | Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS);
+
+            int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                flags |= PendingIntent.FLAG_IMMUTABLE;
+            }
+            PendingIntent pendingIntent = buildServiceRecoveryPendingIntent(recoveryIntent, flags);
+            AlarmManager alarmManager = (AlarmManager) getSystemService(ALARM_SERVICE);
+            if (alarmManager == null) return;
+            long triggerAtMs = SystemClock.elapsedRealtime() + Math.max(1_000L, delayMs);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                alarmManager.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAtMs, pendingIntent);
+            } else {
+                alarmManager.set(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAtMs, pendingIntent);
+            }
+            appendSysLog("已安排服务自恢复闹钟 reason=" + reason
+                + ", delay_ms=" + delayMs
+                + ", gateway_ip=" + config.ip
+                + ", key_len=" + config.key.length());
+        } catch (Exception e) {
+            appendSysLog("安排服务自恢复闹钟失败 reason=" + reason + ", error=" + e.getMessage());
+        }
+    }
+
+    private void cancelServiceRecoveryAlarm(String reason) {
+        try {
+            Intent recoveryIntent = new Intent(this, BootRecoveryActivity.class);
+            int flags = PendingIntent.FLAG_NO_CREATE;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                flags |= PendingIntent.FLAG_IMMUTABLE;
+            }
+            PendingIntent pendingIntent = buildServiceRecoveryPendingIntent(recoveryIntent, flags);
+            if (pendingIntent == null) return;
+            AlarmManager alarmManager = (AlarmManager) getSystemService(ALARM_SERVICE);
+            if (alarmManager != null) {
+                alarmManager.cancel(pendingIntent);
+            }
+            pendingIntent.cancel();
+            appendSysLog("已取消服务自恢复闹钟 reason=" + reason);
+        } catch (Exception e) {
+            appendSysLog("取消服务自恢复闹钟失败 reason=" + reason + ", error=" + e.getMessage());
+        }
+    }
+
+    private PendingIntent buildServiceRecoveryPendingIntent(Intent recoveryIntent, int flags) {
+        return PendingIntent.getActivity(
+            this,
+            SERVICE_RECOVERY_REQUEST_CODE,
+            recoveryIntent,
+            flags
+        );
+    }
+
+    private JSONObject readJson(File file) throws Exception {
+        try (FileInputStream fis = new FileInputStream(file)) {
+            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+            byte[] buffer = new byte[4096];
+            int len;
+            while ((len = fis.read(buffer)) != -1) {
+                baos.write(buffer, 0, len);
+            }
+            return new JSONObject(new String(baos.toByteArray(), StandardCharsets.UTF_8));
+        }
+    }
+
     private synchronized void appendSysLog(String msg) {
         ensureSysLogWithinLimit();
         String line = formatWallTime(System.currentTimeMillis()) + " [SYS] " + msg + "\n";
@@ -738,6 +895,11 @@ public class PythonRunnerService extends Service {
 
     @Override
     public void onDestroy() {
+        boolean shouldRecover = !stopRequestedByUser && isServiceAutoStartEnabled();
+        appendSysLog("Service onDestroy stopRequestedByUser=" + stopRequestedByUser + ", auto_start=" + isServiceAutoStartEnabled());
+        if (shouldRecover) {
+            scheduleServiceRecovery("service_destroy_system", SERVICE_RECOVERY_DELAY_MS);
+        }
         persistServiceAlive(false);
         stopWork();
         stopHealthCheckLoop(stopRequestedByUser ? "service_destroy_user" : "service_destroy_system");
@@ -765,5 +927,28 @@ public class PythonRunnerService extends Service {
         bridgeExecutor.shutdownNow();
         commandExecutor.shutdownNow();
         super.onDestroy();
+    }
+
+    @Override
+    public void onTaskRemoved(Intent rootIntent) {
+        if (!stopRequestedByUser && isServiceAutoStartEnabled()) {
+            appendSysLog("任务被移除，安排服务自恢复");
+            scheduleServiceRecovery("task_removed", SERVICE_RECOVERY_DELAY_MS);
+        }
+        super.onTaskRemoved(rootIntent);
+    }
+
+    private static class BridgeConfig {
+        final String ip;
+        final String key;
+
+        BridgeConfig(String ip, String key) {
+            this.ip = ip == null ? "" : ip;
+            this.key = key == null ? "" : key;
+        }
+
+        static BridgeConfig empty() {
+            return new BridgeConfig("", "");
+        }
     }
 }
